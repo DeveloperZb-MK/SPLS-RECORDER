@@ -22,7 +22,6 @@ import android.os.IBinder
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import kotlin.math.abs
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -330,63 +329,49 @@ class SplsRecorderService : Service() {
         if (!SplsProviders.isRecording(provider)) return
         if (SplsProviders.limitReached(provider, SplsStore.providerCount(applicationContext, target.id, provider))) return
 
+        // Capture every measurement once from this provider's individual fix.
+        // This immutable snapshot prevents values from being read from different Location states.
+        val nmeaFix = if (nmeaMsl.isFinite() && nmeaFixTimestampMs > 0L) {
+            NmeaMslFix(nmeaMsl, nmeaFixTimestampMs)
+        } else null
+        val measurement = ProviderFixMeasurement.capture(loc, nmeaFix)
+
         // Keep the accuracy measurement from this provider's own Location object only.
         // GPS and Fused rows never inherit a cached Network accuracy.
-        if (!loc.hasAccuracy()) return
-        val h = loc.accuracy.toDouble()
-        if (!h.isFinite() || h <= 0.0) return
+        val h = measurement.horizontalAccuracy ?: return
         val gpsH = if (provider == "gps") h else null
         val networkH = if (provider == "network") h else null
         val fusedH = if (provider == "fused") h else null
 
         val last = lastAt[provider] ?: 0L
         if (now - last < 3000L) return
-        val fixId = loc.elapsedRealtimeNanos
+        val fixId = measurement.elapsedRealtimeNanos
         if (lastFixId[provider] == fixId) return
         lastFixId[provider] = fixId
 
-        // These two optional measurements were introduced in API 26. On Android 7,
-        // leave their CSV cells empty rather than reading unavailable APIs.
-        val vAcc = if (Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy()) {
-            loc.verticalAccuracyMeters.toDouble()
-        } else null
-        val alt = if (loc.hasAltitude()) loc.altitude else null
-        // Prefer Android's native MSL field. Below API 34, use GGA MSL only when its
-        // GNSS timestamp matches this GPS location fix; Network/Fused never borrow it.
-        val nativeMsl = if (Build.VERSION.SDK_INT >= 34 && loc.hasMslAltitude()) loc.mslAltitudeMeters else null
-        val nmeaAgeMs = if (provider == "gps" && loc.time > 0L && nmeaFixTimestampMs > 0L) {
-            abs(loc.time - nmeaFixTimestampMs)
-        } else null
-        val matchedNmeaMsl = if (
-            !nmeaMsl.isNaN() && provider == "gps" &&
-            nmeaAgeMs != null && nmeaAgeMs <= NMEA_MATCH_MAX_AGE_MS
-        ) nmeaMsl else null
-        val msl = nativeMsl ?: matchedNmeaMsl
-        val mslSource = when {
-            nativeMsl != null -> "native"
-            matchedNmeaMsl != null -> "nmea"
-            else -> null
-        }
-        val matchedNmeaTimestamp = if (mslSource == "nmea") nmeaFixTimestampMs else null
-        val matchedNmeaAge = if (mslSource == "nmea") nmeaAgeMs else null
-        val speed = if (loc.hasSpeed()) loc.speed.toDouble() else null
-        val bearing = if (loc.hasBearing()) loc.bearing.toDouble() else null
-        val bearingAcc = if (Build.VERSION.SDK_INT >= 26 && loc.hasBearingAccuracy()) {
-            loc.bearingAccuracyDegrees.toDouble()
-        } else null
+        val vAcc = measurement.verticalAccuracy
+        val alt = measurement.altitude
+        val mslMeasurement = measurement.msl
+        val msl = mslMeasurement?.altitudeMeters
+        val mslSource = mslMeasurement?.source
+        val matchedNmeaTimestamp = mslMeasurement?.nmeaFixTimestampMs
+        val matchedNmeaAge = mslMeasurement?.ageMs
+        val speed = measurement.speed
+        val bearing = measurement.bearing
+        val bearingAcc = measurement.bearingAccuracy
 
         lastAt[provider] = now
         val prev = lastPos[provider]
         val gapOk = prev != null && now - prev.at < 60_000L
-        val jitter = if (gapOk) SplsGeo.distanceM(prev!!.lat, prev.lon, loc.latitude, loc.longitude) else null
+        val jitter = if (gapOk) SplsGeo.distanceM(prev!!.lat, prev.lon, measurement.latitude, measurement.longitude) else null
         val window = recent.getOrPut(provider) { ArrayDeque() }
         if (!gapOk) window.clear()
         val drift = if (window.size >= 3) {
             val mLat = window.sumOf { it.lat } / window.size
             val mLon = window.sumOf { it.lon } / window.size
-            SplsGeo.distanceM(mLat, mLon, loc.latitude, loc.longitude)
+            SplsGeo.distanceM(mLat, mLon, measurement.latitude, measurement.longitude)
         } else null
-        val here = Pos(loc.latitude, loc.longitude, now)
+        val here = Pos(measurement.latitude, measurement.longitude, now)
         lastPos[provider] = here
         window.addLast(here)
         while (window.size > 20) window.removeFirst()
@@ -394,7 +379,7 @@ class SplsRecorderService : Service() {
         SplsStore.append(
             applicationContext, target.id,
             SplsRow(
-                System.currentTimeMillis(), provider, loc.latitude, loc.longitude,
+                System.currentTimeMillis(), provider, measurement.latitude, measurement.longitude,
                 gpsH, networkH, fusedH, vAcc, alt, msl, speed, bearing, bearingAcc, jitter, drift,
                 mslSource, matchedNmeaTimestamp, matchedNmeaAge
             )
