@@ -47,7 +47,6 @@ class SplsRecorderService : Service() {
 
     private var nmeaMsl = Double.NaN
     private var nmeaFixTimestampMs = 0L
-    private var nmeaReceivedAtElapsedMs = 0L
     private var cachedLoc: SplsLocation? = null
     private var cachedAt = 0L
     private val lastAt = HashMap<String, Long>()
@@ -177,7 +176,6 @@ class SplsRecorderService : Service() {
 
         nmeaMsl = msl
         nmeaFixTimestampMs = fixTimestampMs
-        nmeaReceivedAtElapsedMs = SystemClock.elapsedRealtime()
     }
 
     @Suppress("DEPRECATION")
@@ -353,20 +351,16 @@ class SplsRecorderService : Service() {
             loc.verticalAccuracyMeters.toDouble()
         } else null
         val alt = if (loc.hasAltitude()) loc.altitude else null
-        // Prefer Android's native MSL field. Below API 34, use the GGA value only
-        // when it belongs to this GPS fix; Network/Fused may borrow a recently received GNSS value.
+        // Prefer Android's native MSL field. Below API 34, use GGA MSL only when its
+        // GNSS timestamp matches this GPS location fix; Network/Fused never borrow it.
         val nativeMsl = if (Build.VERSION.SDK_INT >= 34 && loc.hasMslAltitude()) loc.mslAltitudeMeters else null
         val nmeaAgeMs = if (provider == "gps" && loc.time > 0L && nmeaFixTimestampMs > 0L) {
             abs(loc.time - nmeaFixTimestampMs)
         } else null
-        val nmeaFresh = nmeaReceivedAtElapsedMs > 0L &&
-            now - nmeaReceivedAtElapsedMs in 0L..NMEA_MATCH_MAX_AGE_MS
-        val matchedNmeaMsl = when {
-            nmeaMsl.isNaN() -> null
-            provider == "gps" && nmeaAgeMs != null && nmeaAgeMs <= NMEA_MATCH_MAX_AGE_MS -> nmeaMsl
-            provider != "gps" && nmeaFresh -> nmeaMsl
-            else -> null
-        }
+        val matchedNmeaMsl = if (
+            !nmeaMsl.isNaN() && provider == "gps" &&
+            nmeaAgeMs != null && nmeaAgeMs <= NMEA_MATCH_MAX_AGE_MS
+        ) nmeaMsl else null
         val msl = nativeMsl ?: matchedNmeaMsl
         val mslSource = when {
             nativeMsl != null -> "native"
